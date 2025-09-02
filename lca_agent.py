@@ -10,8 +10,10 @@ import psycopg2
 from pgvector.psycopg2 import register_vector
 from sentence_transformers import SentenceTransformer
 import llm_interface
+import human_interface
 import time
 import json
+from tqdm import tqdm
 
 # --- This must match test.py and docker-compose.yml ---
 DB_CONFIG = {
@@ -70,7 +72,7 @@ class LCAAgent:
             if cur.fetchone()[0] > 0: return True
         return False
 
-    def calculate_lca_for_project(self, project_name, project_details):
+    def calculate_lca_for_project(self, project_name, project_details, enable_human_review=True, use_editor=True):
         if not self.is_ready():
             return None
 
@@ -90,7 +92,11 @@ class LCAAgent:
             # Step 1b: Quantify each stage to build the full recipe
             print("   - Step 1b: Analysing each lifecycle stage...")
             full_recipe = {"processes": []}
-            for stage in lifecycle_stages.get("stages", []):
+            stages = lifecycle_stages.get("stages", [])
+            
+            # Show progress bar for stage analysis
+            print(f"   - Analysing {len(stages)} lifecycle stages...")
+            for stage in tqdm(stages, desc="Analysing stages", unit="stage"):
                 stage_recipe = llm_interface.quantify_lifecycle_stage_with_llm(
                     self.llm_client, stage['stage_name'], stage['output_flow'], project_details
                 )
@@ -104,6 +110,29 @@ class LCAAgent:
             full_recipe["final_process_name"] = full_recipe["processes"][-1]["name"]
 
             self._print_recipe_summary(full_recipe)
+            
+            # HUMAN-IN-THE-LOOP REVIEW STEP
+            if enable_human_review:
+                print("\n🔄 HUMAN-IN-THE-LOOP REVIEW ENABLED")
+                human_interface_obj = human_interface.HumanInterface(use_editor=use_editor)
+                
+                # Present the recipe for review and editing
+                edited_recipe = human_interface_obj.review_and_edit_recipe(full_recipe, project_name)
+                
+                if edited_recipe is None:
+                    print("❌ Calculation cancelled by user during review.")
+                    return {"error": "Calculation cancelled by user during human review."}
+                
+                # Ask for final confirmation
+                if not human_interface_obj.confirm_calculation(edited_recipe):
+                    print("❌ Calculation cancelled by user during final confirmation.")
+                    return {"error": "Calculation cancelled by user during final confirmation."}
+                
+                # Use the edited recipe for the rest of the calculation
+                full_recipe = edited_recipe
+                print("✅ Proceeding with human-reviewed recipe...")
+            else:
+                print("🤖 Skipping human review - proceeding with LLM-generated recipe...")
             
             flow_refs = self._map_recipe_flows_to_refs(full_recipe)
             process_refs = {}
@@ -147,10 +176,16 @@ class LCAAgent:
             print("--- [Calculated Impact Results] ---")
             inventory = result.get_total_impacts()
             
-
             self._print_raw_result(inventory)
 
+            # Collect per-process direct GWP (more accurate than recipe heuristics)
+            per_process_breakdown = self._collect_per_process_gwp(result, full_recipe)
+            if per_process_breakdown:
+                self._print_per_process_breakdown(per_process_breakdown)
+
             formatted_result = self._format_result(inventory, project_name, final_process_name)
+            if per_process_breakdown:
+                formatted_result["per_process"] = per_process_breakdown
             self.total_footprint_kg_co2e += formatted_result.get("total_kg_co2e", 0)
             result.dispose()
             return formatted_result
@@ -312,3 +347,48 @@ class LCAAgent:
         print("\n--- [LLM-Generated Lifecycle Model] ---")
         print(json.dumps(recipe, indent=2))
         print("---------------------------------------\n")
+
+    def _print_per_process_breakdown(self, per_process):
+        print("\n   --- [Per-Process CO2 (Direct GWP 100a)] ---")
+        if not per_process:
+            print("   - No per-process breakdown available.")
+            print("   ---------------------------------------\n")
+            return
+        for row in per_process:
+            name = row.get("process_name", "unknown")
+            gwp = row.get("gwp_kg_co2e", 0.0)
+            unit = row.get("unit", "kg CO2-Eq")
+            print(f"     - {name}: {gwp:.4f} {unit}")
+        print("   ---------------------------------------\n")
+
+    def _collect_per_process_gwp(self, result, recipe):
+        """
+        Returns list of dicts: [{ name, id, gwp_kg_co2e, top_contributor? }]
+        Uses direct impacts per tech flow and extracts GWP 100a.
+        """
+        try:
+            techflows = result.get_tech_flows()
+        except Exception:
+            return []
+        breakdown = []
+        for tf in techflows:
+            try:
+                impacts = result.get_direct_impacts_of(tf)
+            except Exception:
+                continue
+            gwp = None
+            for im in impacts:
+                name_lower = im.impact_category.name.lower()
+                if "gwp" in name_lower and "100" in name_lower:
+                    gwp = im
+                    break
+            if gwp is not None:
+                breakdown.append({
+                    "process_name": getattr(tf.provider, "name", "unknown"),
+                    "process_id": getattr(tf.provider, "id", "unknown"),
+                    "gwp_kg_co2e": round(gwp.amount, 6),
+                    "unit": getattr(gwp.impact_category, "ref_unit", "kg CO2-Eq")
+                })
+        # Sort descending by gwp
+        breakdown.sort(key=lambda x: x["gwp_kg_co2e"], reverse=True)
+        return breakdown

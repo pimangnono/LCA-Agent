@@ -45,10 +45,13 @@ def run_cutlery_study():
         print(json.dumps(context, indent=2))
         print("--------------------------\n")
 
-        # 3. Run the generative LCA calculation
+        # 3. Run the generative LCA calculation with human review
+        print("🚀 Starting LCA calculation with human-in-the-loop review...")
         lca_result = lca_agent.calculate_lca_for_project(
             project_name=project_name,
-            project_details=context
+            project_details=context,
+            enable_human_review=True,  # Enable human review
+            use_editor=False  # Use text editor for editing
         )
 
         # 4. Generate the final visual report

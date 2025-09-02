@@ -22,7 +22,9 @@ def run_scenario(lca_agent, scenario_name, context):
 
     lca_result = lca_agent.calculate_lca_for_project(
         project_name=scenario_name,
-        project_details=context
+        project_details=context,
+        enable_human_review=True,  # Enable human review
+        use_editor=True  # Use text editor for editing
     )
 
     print(f"\n--- [FINAL RESULT FOR SCENARIO: {scenario_name}] ---")
