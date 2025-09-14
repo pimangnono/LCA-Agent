@@ -16,3 +16,6 @@ psycopg2-binary
 pgvector
 sentence-transformers
 faiss-cpu
+streamlit
+pydeck
+folium

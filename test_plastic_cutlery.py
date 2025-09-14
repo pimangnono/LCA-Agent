@@ -51,7 +51,8 @@ def run_cutlery_study():
             project_name=project_name,
             project_details=context,
             enable_human_review=True,  # Enable human review
-            use_editor=False  # Use text editor for editing
+            use_editor=False # Use text editor for editing
+           
         )
 
         # 4. Generate the final visual report
