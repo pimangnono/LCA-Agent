@@ -72,7 +72,7 @@ class LCAAgent:
             if cur.fetchone()[0] > 0: return True
         return False
 
-    def calculate_lca_for_project(self, project_name, project_details, enable_human_review=True, use_editor=True, amount=1610):
+    def calculate_lca_for_project(self, project_name, project_details, enable_human_review=True, use_editor=True):
         if not self.is_ready():
             return None
 
@@ -169,10 +169,7 @@ class LCAAgent:
             if not impact_method_ref: return {"error": "Could not find IPCC impact method."}
 
             print("   - Setting up and running the calculation...")
-            # Use the provided amount or default to 1
-            # For plastic cutlery study, use 1610 kg (total weight of avoided PP waste)
-            calculation_amount = amount if amount is not None else 1610
-            setup = o.CalculationSetup(target=product_system_ref, impact_method=impact_method_ref, amount=calculation_amount)
+            setup = o.CalculationSetup(target=product_system_ref, impact_method=impact_method_ref, amount=1610)
             result = self.client.calculate(setup)
             result.wait_until_ready()
             
@@ -302,11 +299,44 @@ class LCAAgent:
                     ref_type_enum = o.RefType.Flow
                     return o.Ref(id=str(flow_id), ref_type=ref_type_enum)
                 else:
+                    # Try canonicalization of verbose names to DB-friendly generics
+                    canon = self._canonicalize_generic(flow_name)
+                    if canon and canon != flow_name:
+                        try:
+                            print(f"     - Retrying with canonicalized name '{canon}'")
+                            query_embedding = self.embedding_model.encode(canon)
+                            cur.execute("SELECT id, name, flow_type FROM flows ORDER BY name_embedding <=> %s LIMIT 1;", (query_embedding,))
+                            result2 = cur.fetchone()
+                            if result2:
+                                flow_id, flow_name_match, flow_type_str = result2
+                                print(f"       - Canonical MATCH for '{flow_name}': '{flow_name_match}'")
+                                return o.Ref(id=str(flow_id), ref_type=o.RefType.Flow)
+                        except Exception as e2:
+                            print(f"       - Canonical retry failed: {e2}")
                     print(f"     - SEARCH FAILED: No match found for '{flow_name}'.")
                     return None
         except Exception as e:
             print(f"     - ERROR during PGVector search for '{flow_name}': {e}")
             return None
+
+    def _canonicalize_generic(self, name: str) -> str:
+        """Heuristic canonicalization for technosphere-like names to generic DB flows."""
+        if not isinstance(name, str):
+            return name
+        n = name.lower()
+        # Waste and EoL
+        if any(k in n for k in ["waste", "landfill", "incinerat", "disposal", "treated packaging"]):
+            return "Waste, municipal solid"
+        # Packaging
+        if "packag" in n:
+            return "Packaging, plastic"
+        # Food & ingredients & agriculture & baked goods
+        if any(k in n for k in ["cookie", "ingredient", "agricultur", "food", "baked"]):
+            return "Food, unspecified"
+        # Retail/consumer phrasing still a product
+        if any(k in n for k in ["retail", "consumer", "household", "storage"]):
+            return "Food, unspecified"
+        return name
 
     def _find_impact_method_ref(self):
         """Finds the impact method reference using the get_descriptors method."""
@@ -350,236 +380,6 @@ class LCAAgent:
         print("\n--- [LLM-Generated Lifecycle Model] ---")
         print(json.dumps(recipe, indent=2))
         print("---------------------------------------\n")
-
-    # --- Web-first: generate recipe only (no process creation/calculation) ---
-    def generate_recipe_only(self, project_name: str, project_details: dict, progress_callback=None) -> dict:
-        """Returns full_recipe with processes and final_process_name.
-        Does not create processes or run openLCA. Safe for UI preview/editing.
-        """
-        # Step 1a
-        lifecycle_stages = llm_interface.brainstorm_lifecycle_stages_with_llm(
-            self.llm_client, project_name, project_details
-        )
-        if not lifecycle_stages:
-            return {"error": "LLM failed to brainstorm lifecycle stages."}
-        # Step 1b
-        full_recipe = {"processes": []}
-        stages = lifecycle_stages.get("stages", [])
-        total = max(len(stages), 1)
-        for idx, stage in enumerate(stages, start=1):
-            if progress_callback:
-                try:
-                    progress_callback(min(int(idx / total * 100), 100), f"Quantifying stage {idx}/{total}: {stage['stage_name']}")
-                except Exception:
-                    pass
-            stage_recipe = llm_interface.quantify_lifecycle_stage_with_llm(
-                self.llm_client, stage['stage_name'], stage['output_flow'], project_details
-            )
-            if stage_recipe:
-                full_recipe["processes"].append(stage_recipe)
-            time.sleep(2)
-        if not full_recipe["processes"]:
-            return {"error": "LLM failed to analyse any lifecycle stages."}
-        full_recipe["final_process_name"] = full_recipe["processes"][-1]["name"]
-        return full_recipe
-
-    # --- New: calculate directly from a provided recipe (for web UI) ---
-    def calculate_from_recipe(self, project_name: str, recipe: dict, progress_callback=None):
-        if not self.is_ready():
-            return {"error": "Agent not ready"}
-        temp_objects_to_delete = []
-        try:
-            self._print_recipe_summary(recipe)
-            if progress_callback:
-                try:
-                    progress_callback(10, "Mapping flows to database references")
-                except Exception:
-                    pass
-            flow_refs = self._map_recipe_flows_to_refs(recipe)
-            process_refs = {}
-            processes = recipe.get('processes', [])
-            total = max(len(processes), 1)
-            for idx, process_def in enumerate(processes, start=1):
-                original_process_name = process_def.get('name')
-                if not original_process_name:
-                    continue
-                process = self._create_lca_process(process_def, flow_refs)
-                if process:
-                    process_ref = process.to_ref()
-                    process_refs[original_process_name] = process_ref
-                    temp_objects_to_delete.append(process_ref)
-                if progress_callback:
-                    try:
-                        base = 10
-                        span = 60
-                        pct = base + int(idx / total * span)
-                        progress_callback(min(pct, 75), f"Created process {idx}/{total}: {original_process_name}")
-                    except Exception:
-                        pass
-
-            final_process_name = recipe.get('final_process_name') or (recipe.get('processes', [{}])[-1].get('name') if recipe.get('processes') else None)
-            final_process_ref = process_refs.get(final_process_name)
-            if not final_process_ref:
-                return {"error": f"Crucial final process '{final_process_name}' could not be built."}
-
-            print("   - Creating a product system and auto-linking processes...")
-            if progress_callback:
-                try:
-                    progress_callback(80, "Creating product system and auto-linking")
-                except Exception:
-                    pass
-            linking_config = o.LinkingConfig(provider_linking=o.ProviderLinking.PREFER_DEFAULTS)
-            product_system_ref = self.client.create_product_system(final_process_ref, linking_config)
-            if not product_system_ref:
-                return {"error": "Failed to create product system."}
-            temp_objects_to_delete.append(product_system_ref)
-
-            print(f" Searching for impact method 'IPCC 2013'...")
-            if progress_callback:
-                try:
-                    progress_callback(85, "Searching for impact method 'IPCC 2013'")
-                except Exception:
-                    pass
-            impact_method_ref = self._find_impact_method_ref()
-            if not impact_method_ref:
-                return {"error": "Could not find IPCC impact method."}
-
-            print("   - Setting up and running the calculation...")
-            if progress_callback:
-                try:
-                    progress_callback(90, "Running openLCA calculation")
-                except Exception:
-                    pass
-            setup = o.CalculationSetup(target=product_system_ref, impact_method=impact_method_ref, amount=1610)
-            result = self.client.calculate(setup)
-            result.wait_until_ready()
-
-            print("--- [Calculated Impact Results] ---")
-            inventory = result.get_total_impacts()
-            self._print_raw_result(inventory)
-
-            per_process_breakdown = self._collect_per_process_gwp(result, recipe)
-            if per_process_breakdown:
-                self._print_per_process_breakdown(per_process_breakdown)
-
-            formatted_result = self._format_result(inventory, project_name, final_process_name)
-            if per_process_breakdown:
-                formatted_result["per_process"] = per_process_breakdown
-            result.dispose()
-            if progress_callback:
-                try:
-                    progress_callback(100, "Calculation complete")
-                except Exception:
-                    pass
-            return formatted_result
-        except Exception as e:
-            return {"error": f"Unexpected error in calculate_from_recipe: {e}"}
-        finally:
-            if self.client and temp_objects_to_delete:
-                print(f"   - Cleaning up {len(temp_objects_to_delete)} temporary objects from server...")
-                for obj_ref in reversed(temp_objects_to_delete):
-                    self.client.delete(obj_ref)
-
-    # --- Special method for plastic cutlery study with correct amount ---
-    def calculate_from_recipe_with_amount(self, project_name: str, recipe: dict, amount: float, progress_callback=None):
-        """
-        Calculate from recipe with a specific amount (for plastic cutlery study).
-        This method is identical to calculate_from_recipe but uses the specified amount.
-        """
-        if not self.is_ready():
-            return {"error": "Agent not ready"}
-        temp_objects_to_delete = []
-        try:
-            self._print_recipe_summary(recipe)
-            if progress_callback:
-                try:
-                    progress_callback(10, "Mapping flows to database references")
-                except Exception:
-                    pass
-            flow_refs = self._map_recipe_flows_to_refs(recipe)
-            process_refs = {}
-            processes = recipe.get('processes', [])
-            total = max(len(processes), 1)
-            for idx, process_def in enumerate(processes, start=1):
-                original_process_name = process_def.get('name')
-                if not original_process_name:
-                    continue
-                process = self._create_lca_process(process_def, flow_refs)
-                if process:
-                    process_ref = process.to_ref()
-                    process_refs[original_process_name] = process_ref
-                    temp_objects_to_delete.append(process_ref)
-                if progress_callback:
-                    try:
-                        base = 10
-                        span = 60
-                        pct = base + int(idx / total * span)
-                        progress_callback(min(pct, 75), f"Created process {idx}/{total}: {original_process_name}")
-                    except Exception:
-                        pass
-
-            final_process_name = recipe.get('final_process_name') or (recipe.get('processes', [{}])[-1].get('name') if recipe.get('processes') else None)
-            final_process_ref = process_refs.get(final_process_name)
-            if not final_process_ref:
-                return {"error": f"Crucial final process '{final_process_name}' could not be built."}
-
-            print("   - Creating a product system and auto-linking processes...")
-            if progress_callback:
-                try:
-                    progress_callback(80, "Creating product system and auto-linking")
-                except Exception:
-                    pass
-            linking_config = o.LinkingConfig(provider_linking=o.ProviderLinking.PREFER_DEFAULTS)
-            product_system_ref = self.client.create_product_system(final_process_ref, linking_config)
-            if not product_system_ref:
-                return {"error": "Failed to create product system."}
-            temp_objects_to_delete.append(product_system_ref)
-
-            print(f" Searching for impact method 'IPCC 2013'...")
-            if progress_callback:
-                try:
-                    progress_callback(85, "Searching for impact method 'IPCC 2013'")
-                except Exception:
-                    pass
-            impact_method_ref = self._find_impact_method_ref()
-            if not impact_method_ref:
-                return {"error": "Could not find IPCC impact method."}
-
-            print("   - Setting up and running the calculation...")
-            if progress_callback:
-                try:
-                    progress_callback(90, "Running openLCA calculation")
-                except Exception:
-                    pass
-            setup = o.CalculationSetup(target=product_system_ref, impact_method=impact_method_ref, amount=1610)
-            result = self.client.calculate(setup)
-            result.wait_until_ready()
-
-            print("--- [Calculated Impact Results] ---")
-            inventory = result.get_total_impacts()
-            self._print_raw_result(inventory)
-
-            per_process_breakdown = self._collect_per_process_gwp(result, recipe)
-            if per_process_breakdown:
-                self._print_per_process_breakdown(per_process_breakdown)
-
-            formatted_result = self._format_result(inventory, project_name, final_process_name)
-            if per_process_breakdown:
-                formatted_result["per_process"] = per_process_breakdown
-            result.dispose()
-            if progress_callback:
-                try:
-                    progress_callback(100, "Calculation complete")
-                except Exception:
-                    pass
-            return formatted_result
-        except Exception as e:
-            return {"error": f"Unexpected error in calculate_from_recipe_with_amount: {e}"}
-        finally:
-            if self.client and temp_objects_to_delete:
-                print(f"   - Cleaning up {len(temp_objects_to_delete)} temporary objects from server...")
-                for obj_ref in reversed(temp_objects_to_delete):
-                    self.client.delete(obj_ref)
 
     def _print_per_process_breakdown(self, per_process):
         print("\n   --- [Per-Process CO2 (Direct GWP 100a)] ---")

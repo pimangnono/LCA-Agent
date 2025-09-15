@@ -175,4 +175,3 @@ def quantify_lifecycle_stage_with_llm(llm_client, stage_name, output_flow, conte
     print(f"LLM Failure: Could not generate a valid quantified recipe with emissions for stage '{stage_name}'.")
     return None
 
-
